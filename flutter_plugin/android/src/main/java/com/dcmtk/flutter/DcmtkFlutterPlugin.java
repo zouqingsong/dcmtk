@@ -132,22 +132,22 @@ public class DcmtkFlutterPlugin implements FlutterPlugin, MethodCallHandler {
         handleExtractImage(call, result);
         break;
       case "testServerConnection":
-        handleTestServerConnection(call, result);
+        offMainThread(call, result, this::handleTestServerConnection);
         break;
       case "testServerConnectionTls":
-        handleTestServerConnectionTls(call, result);
+        offMainThread(call, result, this::handleTestServerConnectionTls);
         break;
       case "queryPatients":
-        handleQueryPatients(call, result);
+        offMainThread(call, result, this::handleQueryPatients);
         break;
       case "queryStudiesForPatient":
-        handleQueryStudiesForPatient(call, result);
+        offMainThread(call, result, this::handleQueryStudiesForPatient);
         break;
       case "querySeriesForStudy":
-        handleQuerySeriesForStudy(call, result);
+        offMainThread(call, result, this::handleQuerySeriesForStudy);
         break;
       case "queryInstancesForSeries":
-        handleQueryInstancesForSeries(call, result);
+        offMainThread(call, result, this::handleQueryInstancesForSeries);
         break;
       case "downloadInstancesViaCMove":
         handleDownloadInstances(call, result);
@@ -841,6 +841,42 @@ public class DcmtkFlutterPlugin implements FlutterPlugin, MethodCallHandler {
 
   private void runOnMainThread(Runnable runnable) {
     new android.os.Handler(android.os.Looper.getMainLooper()).post(runnable);
+  }
+
+  private interface CallHandler {
+    void handle(MethodCall call, Result result);
+  }
+
+  /**
+   * Runs a network round trip (association, C-ECHO, C-FIND) on a worker
+   * thread so a slow or unreachable PACS cannot freeze the UI or trip an ANR;
+   * the reply is posted back to the main thread, as Flutter requires.
+   */
+  private void offMainThread(MethodCall call, Result result, CallHandler handler) {
+    final Result onMain = new Result() {
+      @Override
+      public void success(Object value) {
+        runOnMainThread(() -> result.success(value));
+      }
+
+      @Override
+      public void error(@NonNull String code, String message, Object details) {
+        runOnMainThread(() -> result.error(code, message, details));
+      }
+
+      @Override
+      public void notImplemented() {
+        runOnMainThread(result::notImplemented);
+      }
+    };
+    new Thread(() -> {
+      try {
+        handler.handle(call, onMain);
+      } catch (Throwable t) {
+        Log.e(TAG, call.method + " failed", t);
+        onMain.error("NATIVE_ERROR", String.valueOf(t.getMessage()), null);
+      }
+    }, "dcmtk-" + call.method).start();
   }
 
   @Override

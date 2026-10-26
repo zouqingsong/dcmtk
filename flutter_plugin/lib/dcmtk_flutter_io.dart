@@ -18,11 +18,17 @@ class DcmtkFlutter {
   late _LoadDicomFile? _loadDicomFile;
   late _FreeString? _freeString;
   
-  // Method channel (for iOS and macOS)
+  /// Method channel (for all supported mobile/desktop platforms)
   static const MethodChannel _methodChannel = MethodChannel('dcmtk_flutter');
 
-  /// Whether the current platform uses MethodChannel (iOS/macOS/Windows/Linux)
-  bool get _useMethodChannel => Platform.isIOS || Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+  /// Whether the current platform uses MethodChannel.
+  ///
+  /// Android does too: its plugin (DcmtkFlutterPlugin.java) handles every
+  /// method here, including the C-FIND queries and C-STORE SCP. Leaving it
+  /// out sends Android down the `else` branches, which return empty results —
+  /// a PACS browser that silently finds no patients.
+  bool get _useMethodChannel =>
+      Platform.isAndroid || Platform.isIOS || Platform.isMacOS || Platform.isWindows || Platform.isLinux;
 
   DcmtkFlutter._internal() {
     if (Platform.isAndroid) {
