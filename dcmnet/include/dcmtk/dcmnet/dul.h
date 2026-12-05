@@ -130,9 +130,29 @@ extern DCMTK_DCMNET_EXPORT OFGlobal<unsigned long> dcmEnableBackwardCompatibilit
  */
 extern DCMTK_DCMNET_EXPORT OFGlobal<size_t> dcmAssociatePDUSizeLimit;   /* default: 1 MB */
 
+/** TCP/IP protocol family to be used for network connections
+ */
+enum T_ASC_ProtocolFamily
+{
+  /// default behaviour. Currently identical to ASC_AF_INET
+  ASC_AF_Default,
+  /// only use IPv4
+  ASC_AF_INET,
+  /// only use IPv6
+  ASC_AF_INET6,
+  /// dual-stack operation, automatically select IPv4 or IPv6
+  ASC_AF_UNSPEC
+};
+
+/** TCP/IP protocol family to be supported for incoming network
+ *  connections in association acceptors.
+ */
+extern DCMTK_DCMNET_EXPORT OFGlobal<T_ASC_ProtocolFamily> dcmIncomingProtocolFamily;
+
 typedef void DUL_NETWORKKEY;
 typedef void DUL_ASSOCIATIONKEY;
 typedef unsigned char DUL_PRESENTATIONCONTEXTID;
+typedef void (*DUL_CREATEPROCESS_CALLBACK)(void *);
 
 /** pure virtual base class for DUL mode callbacks
  */
@@ -175,15 +195,6 @@ public:
    */
   virtual void callback(unsigned long mode) = 0;
 };
-
-enum T_ASC_ProtocolFamily
-{
-  ASC_AF_Default,
-  ASC_AF_INET,
-  ASC_AF_INET6,
-  ASC_AF_UNSPEC
-};
-
 
 typedef struct {
     char applicationContextName[DUL_LEN_NAME + 1];
@@ -573,8 +584,10 @@ DCMTK_DCMNET_EXPORT OFCondition DUL_readSocketHandleAsForkedChild();
  *     The content of this parameter is ignored on Posix platforms but required
  *     on Win32, where the child process is created with CreateProcess and the
  *     command line parameters have to be passed from parent to child.
+ *  @param pointer to a callback function that will be called on Windows
+ *     when a child process has been created using CreateProcessA().
  */
-DCMTK_DCMNET_EXPORT void DUL_requestForkOnTransportConnectionReceipt(int argc, char *argv[]);
+DCMTK_DCMNET_EXPORT void DUL_requestForkOnTransportConnectionReceipt(int argc, char *argv[], DUL_CREATEPROCESS_CALLBACK cb = NULL);
 
 /** this function sets a flag in the association that the current process
  *  is the parent process after a fork() operation and that the association

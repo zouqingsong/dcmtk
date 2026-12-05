@@ -136,6 +136,25 @@ bulk data URI options:
   +bs  --bulk-subdir
          create subdirectory for each SOP instance
          (default: no subdirectory)
+
+charset handling:
+
+  +c   --charset-keep
+         write the original charset to JSON (default)
+
+  -c   --charset-replace
+         replace the original charset with UTF-8 in JSON
+
+specific character set:
+  +Cr  --charset-require
+         require declaration of extended charset (def.)
+
+  +Ca  --charset-assume  [c]harset: string
+         assume charset c if no extended charset declared
+
+  +Cc  --charset-check-all
+         check all data elements with string values
+         (default: only PN, LO, LT, SH, ST, UC and UT)
 \endverbatim
 
 \subsection dcm2json_output_options output options
@@ -344,19 +363,19 @@ The file name extension for the bulk data files generated can be used to
 determine the MIME type that should be returned by the WADO-RS server:
 
 \verbatim
-Extension     MIME Type
+  Extension     MIME Type
 
-.bin          application/octet-stream
-.jpeg         image/jpeg
-.dicom-rle    image/dicom-rle
-.jls          image/jls
-.jp2          image/jp2
-.jpx          image/jpx
-.jphc         image/jphc
-.jxl          image/jxl
-.mpeg         video/mpeg
-.mp4          video/mp4
-.H265         video/H265
+  .bin          application/octet-stream
+  .jpeg         image/jpeg
+  .dicom-rle    image/dicom-rle
+  .jls          image/jls
+  .jp2          image/jp2
+  .jpx          image/jpx
+  .jphc         image/jphc
+  .jxl          image/jxl
+  .mpeg         video/mpeg
+  .mp4          video/mp4
+  .H265         video/H265
 \endverbatim
 
 Finally, it should be noted that bulk data will be written "as is", i.e.
@@ -384,6 +403,13 @@ As required by the DICOM JSON encoding, \b dcm2json always creates output in
 Unicode UTF-8 encoding and converts DICOM data sets accordingly.  If this is
 not possible, for example because DCMTK has been compiled without character set
 conversion support, an error is returned.
+
+If the attribute (0008,0005) "Specific Character Set" is missing in the input file,
+although needed, option \e --charset-assume can be used to specify an appropriate
+character set manually (using one of the DICOM defined terms such as "ISO_IR 100").
+The following terms are also supported and mapped automatically to the
+associated DICOM defined terms: latin-1, latin-2, latin-3, latin-4, latin-5,
+latin-9, cyrillic, arabic, greek, hebrew.
 
 \section dcm2json_logging LOGGING
 
@@ -480,8 +506,12 @@ The \e DCMICONVPATH environment variable can be used to specify a different
 location.  If a different location is specified, those mapping tables also
 replace any built-in tables.
 
+\section dcm2json_see_also SEE ALSO
+
+<b>json2dcm</b>(1)
+
 \section dcm2json_copyright COPYRIGHT
 
-Copyright (C) 2016-2025 by OFFIS e.V., Escherweg 2, 26121 Oldenburg, Germany.
+Copyright (C) 2016-2026 by OFFIS e.V., Escherweg 2, 26121 Oldenburg, Germany.
 
 */

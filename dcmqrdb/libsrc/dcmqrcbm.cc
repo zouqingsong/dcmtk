@@ -199,9 +199,9 @@ OFCondition DcmQueryRetrieveMoveContext::performMoveSubOp(DIC_UI sopClass, DIC_U
     /* shared lock image file */
     int lockfd;
 #ifdef O_BINARY
-    lockfd = open(fname, O_RDONLY | O_BINARY, 0666);
+    lockfd = open(fname, O_RDONLY | O_BINARY);
 #else
-    lockfd = open(fname, O_RDONLY , 0666);
+    lockfd = open(fname, O_RDONLY);
 #endif
     if (lockfd < 0) {
         /* due to quota system the file could have been deleted */
@@ -317,6 +317,9 @@ OFCondition DcmQueryRetrieveMoveContext::buildSubAssociation(T_DIMSE_C_MoveRQ *r
     }
 
     if (cond.good()) {
+        // use the same network protocol family for incoming and outgoing connections
+        ASC_setProtocolFamily(params, dcmIncomingProtocolFamily.get());
+
         cond = ASC_setTransportLayerType(params, options_.secureConnectionRequested_);
         if (cond.bad()) {
             DCMQRDB_ERROR("moveSCP: Cannot create TLS transport layer for sub-ops: " << DimseCondition::dump(temp_str, cond));

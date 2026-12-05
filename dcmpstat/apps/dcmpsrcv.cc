@@ -1,6 +1,6 @@
 /*
  *
- *  Copyright (C) 1999-2025, OFFIS e.V.
+ *  Copyright (C) 1999-2026, OFFIS e.V.
  *  All rights reserved.  See COPYRIGHT file for details.
  *
  *  This software and supporting documentation were developed by
@@ -50,6 +50,7 @@ END_EXTERN_C
 
 #include "dcmtk/ofstd/ofstream.h"
 #include "dcmtk/ofstd/ofipc.h"
+#include "dcmtk/ofstd/ofmem.h"       /* for OFunique_ptr */
 
 #ifdef WITH_ZLIB
 #include <zlib.h>        /* for zlibVersion() */
@@ -855,6 +856,8 @@ int main(int argc, char *argv[])
     OFBool keepMessagePortOpen    = dvi.getMessagePortKeepOpen();
     OFBool useTLS = dvi.getTargetUseTLS(opt_cfgID);
     OFBool notifyTermination      = OFTrue;  // notify IPC server of application termination
+    T_ASC_ProtocolFamily targetProtocol = dvi.getTargetProtocol(opt_cfgID);
+    dcmIncomingProtocolFamily.set(targetProtocol);
 
     if (validationMode)
     {
@@ -1020,11 +1023,13 @@ int main(int argc, char *argv[])
 
 #ifdef WITH_OPENSSL
 
-    DcmTLSTransportLayer *tLayer = NULL;
+    // OFunique_ptr frees the TLS transport layer on every exit path, including
+    // the error returns below that would otherwise skip the cleanup.
+    OFunique_ptr<DcmTLSTransportLayer> tLayer;
     if (useTLS)
     {
-      tLayer = new DcmTLSTransportLayer(NET_ACCEPTOR, tlsRandomSeedFile.c_str(), OFFalse);
-      if (tLayer == NULL)
+      tLayer.reset(new DcmTLSTransportLayer(NET_ACCEPTOR, tlsRandomSeedFile.c_str(), OFFalse));
+      if (!tLayer)
       {
         OFLOG_FATAL(dcmpsrcvLogger, "unable to create TLS transport layer");
         return 1;
@@ -1175,7 +1180,7 @@ int main(int argc, char *argv[])
 #ifdef WITH_OPENSSL
     if (tLayer)
     {
-      cond = ASC_setTransportLayer(net, tLayer, 0);
+      cond = ASC_setTransportLayer(net, tLayer.get(), 0);
       if (cond.bad())
       {
           OFString temp_str;
@@ -1284,7 +1289,7 @@ int main(int argc, char *argv[])
         OFLOG_WARN(dcmpsrcvLogger, "cannot write back random seed, ignoring");
       }
     }
-    delete tLayer;
+    // note: tLayer (an OFunique_ptr) frees the transport layer on return
 #endif
 
     OFSTRINGSTREAM_FREESTR(verboseParametersString)

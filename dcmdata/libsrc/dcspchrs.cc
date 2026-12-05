@@ -175,12 +175,12 @@ OFCondition DcmSpecificCharacterSet::selectCharacterSet(const OFString &fromChar
         if (sourceVM == 0)
         {
             // no character set specified, use ASCII
-            status = DefaultEncodingConverter.selectEncoding("ASCII", DestinationEncoding);
+            status = DefaultEncodingConverter.selectEncoding("ASCII", getDestinationEncoding());
             // output some useful debug information
             if (status.good())
             {
                 DCMDATA_DEBUG("DcmSpecificCharacterSet: Selected character set '' (ASCII) "
-                    << "for the conversion to " << DestinationEncoding);
+                    << "for the conversion to " << getDestinationEncoding());
             }
         }
         else if (sourceVM == 1)
@@ -327,12 +327,12 @@ OFCondition DcmSpecificCharacterSet::selectCharacterSetWithoutCodeExtensions()
     // check whether an appropriate character encoding has been found
     if (!fromEncoding.empty())
     {
-        status = DefaultEncodingConverter.selectEncoding(fromEncoding, DestinationEncoding);
+        status = DefaultEncodingConverter.selectEncoding(fromEncoding, getDestinationEncoding());
         // output some useful debug information
         if (status.good())
         {
             DCMDATA_DEBUG("DcmSpecificCharacterSet: Selected character set '" << SourceCharacterSet
-                << "' (" << fromEncoding << ") for the conversion to " << DestinationEncoding);
+                << "' (" << fromEncoding << ") for the conversion to " << getDestinationEncoding());
         }
     }
     return status;
@@ -469,12 +469,12 @@ OFCondition DcmSpecificCharacterSet::selectCharacterSetWithCodeExtensions(const 
             // but first check whether this encoding has already been added before
             if (conv.second)
             {
-                status = conv.first->second.selectEncoding(encodingName, DestinationEncoding);
+                status = conv.first->second.selectEncoding(encodingName, getDestinationEncoding());
                 if (status.good())
                 {
                     // output some useful debug information
                     DCMDATA_DEBUG("DcmSpecificCharacterSet: Added character set '" << definedTerm
-                        << "' (" << encodingName << ") for the conversion to " << DestinationEncoding);
+                        << "' (" << encodingName << ") for the conversion to " << getDestinationEncoding());
                     // also remember the default descriptor, which refers to the first character set
                     if (i == 0)
                     {
@@ -502,12 +502,12 @@ OFCondition DcmSpecificCharacterSet::selectCharacterSetWithCodeExtensions(const 
             OFMake_pair(OFString("ISO 2022 IR 6"), OFCharacterEncoding()));
         if (conv.second)
         {
-            status = conv.first->second.selectEncoding("ASCII", DestinationEncoding);
+            status = conv.first->second.selectEncoding("ASCII", getDestinationEncoding());
             if (status.good())
             {
                 // output some useful debug information
                 DCMDATA_DEBUG("DcmSpecificCharacterSet: Added character set 'ISO 2022 IR 6' (ASCII) "
-                    << "for the conversion to " << DestinationEncoding
+                    << "for the conversion to " << getDestinationEncoding()
                     << " (because it is needed for one or more of the previously added character sets)");
             } else {
                 DCMDATA_ERROR("DcmSpecificCharacterSet: 'ISO 2022 IR 6' is not supported by"
@@ -549,14 +549,14 @@ OFCondition DcmSpecificCharacterSet::convertString(const char *fromString,
     if (status.good())
     {
         // finally, output some debug information
-        if (DestinationEncoding == "UTF-8")
+        if (getDestinationEncoding() == "UTF-8")
         {
             // output code points only in case of UTF-8 output
-            DCMDATA_TRACE("Converted result in " << DestinationEncoding << " is '"
+            DCMDATA_TRACE("Converted result in " << getDestinationEncoding() << " is '"
                 << convertToLengthLimitedOctalString(toString.c_str(), toString.length()) << "' ("
                 << countCharactersInUTF8String(toString) << " code points)");
         } else {
-            DCMDATA_TRACE("Converted result in " << DestinationEncoding << " is '"
+            DCMDATA_TRACE("Converted result in " << getDestinationEncoding() << " is '"
                 << convertToLengthLimitedOctalString(toString.c_str(), toString.length()) << "'");
         }
     }
@@ -587,34 +587,44 @@ OFCondition DcmSpecificCharacterSet::convertStringWithoutCodeExtensions(const ch
         size_t pos = 0;
         const char *firstChar = fromString;
         const char *currentChar = fromString;
+        const bool isNonASCIIMultiByte = isNonASCIIConformMultiByteSingleValueCharacterSet(getSourceCharacterSet());
+
         // iterate over all characters of the string (as long as there is no error)
         while ((pos < fromLength) && status.good())
         {
             const char c0 = *currentChar++;
-            // check for characters HT, LF, FF, CR or any other specified delimiter
-            const OFBool isDelimiter =  ((c0 == '\011') || (c0 == '\012') || (c0 == '\014') || (c0 == '\015') ||
-                (delimiters.find(c0) != OFString_npos));
-            if (isDelimiter)
+            // check for 2-byte character or the first or second part of a 4-byte character
+            if (isNonASCIIMultiByte && ((c0 & 0x80) != 0))
             {
-                // convert the sub-string (before the delimiter) with the current character set
-                const size_t convertLength = currentChar - firstChar - 1;
-                if (convertLength > 0)
+                // skip the next byte of the current character
+                ++currentChar;
+                ++pos;
+            } else {
+                // check for characters HT, LF, FF, CR or any other specified delimiter
+                const OFBool isDelimiter =  ((c0 == '\011') || (c0 == '\012') || (c0 == '\014') || (c0 == '\015') ||
+                    (delimiters.find(c0) != OFString_npos));
+                if (isDelimiter)
                 {
+                    // convert the sub-string (before the delimiter) with the current character set
+                    const size_t convertLength = currentChar - firstChar - 1;
+                    if (convertLength > 0)
+                    {
+                        // output some debug information
+                        DCMDATA_TRACE("    Converting sub-string '"
+                            << convertToLengthLimitedOctalString(firstChar, convertLength) << "'");
+                        status = DefaultEncodingConverter.convertString(firstChar, convertLength, toString, OFFalse /*clearMode*/);
+                        if (status.bad())
+                            DCMDATA_TRACE("    -> ERROR: " << status.text());
+                    }
                     // output some debug information
-                    DCMDATA_TRACE("    Converting sub-string '"
-                        << convertToLengthLimitedOctalString(firstChar, convertLength) << "'");
-                    status = DefaultEncodingConverter.convertString(firstChar, convertLength, toString, OFFalse /*clearMode*/);
-                    if (status.bad())
-                        DCMDATA_TRACE("    -> ERROR: " << status.text());
+                    DCMDATA_TRACE("    Appending delimiter '"
+                        << convertToLengthLimitedOctalString(currentChar - 1 /* identical to c0 */, 1)
+                        << "' to the output");
+                    // don't forget to append the delimiter
+                    toString += c0;
+                    // start new sub-string after delimiter
+                    firstChar = currentChar;
                 }
-                // output some debug information
-                DCMDATA_TRACE("    Appending delimiter '"
-                    << convertToLengthLimitedOctalString(currentChar - 1 /* identical to c0 */, 1)
-                    << "' to the output");
-                // don't forget to append the delimiter
-                toString += c0;
-                // start new sub-string after delimiter
-                firstChar = currentChar;
             }
             ++pos;
         }
@@ -935,4 +945,11 @@ size_t DcmSpecificCharacterSet::countCharactersInUTF8String(const OFString &utf8
 {
     // just call the appropriate function from the underlying class
     return OFCharacterEncoding::countCharactersInUTF8String(utf8String);
+}
+
+
+OFBool DcmSpecificCharacterSet::isNonASCIIConformMultiByteSingleValueCharacterSet(const OFString &charset)
+{
+    // currently, only Chinese character sets are affected
+    return (charset == "GBK") || (charset == "GB18030");
 }

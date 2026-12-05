@@ -41,6 +41,7 @@ doxygen/dcmtk.tag
 # Ignore built binary files
 */tests/tests
 dcmapps/apps/dcm2img
+dcmapps/apps/dcmtk
 dcmdata/apps/cda2dcm
 dcmdata/apps/dcm2cda
 dcmdata/apps/dcm2json
@@ -48,8 +49,10 @@ dcmdata/apps/dcm2pdf
 dcmdata/apps/dcm2xml
 dcmdata/apps/dcmconv
 dcmdata/apps/dcmcrle
+dcmdata/apps/dcmdecap
 dcmdata/apps/dcmdrle
 dcmdata/apps/dcmdump
+dcmdata/apps/dcmencap
 dcmdata/apps/dcmftest
 dcmdata/apps/dcmgpdir
 dcmdata/apps/dcmodify

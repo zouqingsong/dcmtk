@@ -1,6 +1,6 @@
 /*
  *
- *  Copyright (C) 1994-2025, OFFIS e.V.
+ *  Copyright (C) 1994-2026, OFFIS e.V.
  *  All rights reserved.  See COPYRIGHT file for details.
  *
  *  This software and supporting documentation were partly developed by
@@ -120,6 +120,7 @@ END_EXTERN_C
 #include "dcmtk/ofstd/ofconsol.h"
 #include "dcmtk/ofstd/ofstd.h"
 #include "dcmtk/ofstd/ofsockad.h" /* for class OFSockAddr and SOCK_CLOEXEC */
+#include "dcmtk/ofstd/ofthread.h" /* for class OFMutex */
 
 #include "dcmtk/dcmnet/dul.h"
 #include "dcmtk/dcmnet/dulstruc.h"
@@ -135,8 +136,16 @@ OFGlobal<DcmNativeSocketType> dcmExternalSocketHandle(DCMNET_INVALID_SOCKET);
 OFGlobal<const char *> dcmTCPWrapperDaemonName((const char *)NULL);
 OFGlobal<unsigned long> dcmEnableBackwardCompatibility(0);
 OFGlobal<size_t> dcmAssociatePDUSizeLimit(0x100000);
+OFGlobal<T_ASC_ProtocolFamily> dcmIncomingProtocolFamily(ASC_AF_Default);
 
 static int networkInitialized = 0;
+
+// Serializes the one-time DUL initialization below (the networkInitialized flag and
+// the global DUL FSM StateTable filled by DUL_InitializeFSM()). DUL_InitializeNetwork()
+// can be called concurrently from several threads (e.g. an SCP pool plus multiple SCUs);
+// without this lock the FSM table could be read by one thread while still being written
+// by another, and the flag check/update would race.
+static OFMutex dulNetworkInitMutex;
 
 static OFCondition
 createNetworkKey(const char *mode, int timeout, unsigned long opt,
@@ -192,6 +201,7 @@ static OFBool shouldFork = OFFalse;
 #ifdef _WIN32
 static char **command_argv = NULL;
 static int command_argc = 0;
+static DUL_CREATEPROCESS_CALLBACK create_process_callback = NULL;
 #endif
 
 OFBool DUL_processIsForkedChild()
@@ -242,16 +252,18 @@ OFCondition DUL_readSocketHandleAsForkedChild()
 }
 
 
-void DUL_requestForkOnTransportConnectionReceipt(int argc, char *argv[])
+void DUL_requestForkOnTransportConnectionReceipt(int argc, char *argv[], DUL_CREATEPROCESS_CALLBACK cb)
 {
   shouldFork = OFTrue;
 #ifdef _WIN32
   command_argc = argc;
   command_argv = argv;
+  create_process_callback = cb;
 #else
   // Work around "Unused parameters"
   (void) argc;
   (void) argv;
+  (void) cb;
 #endif
 }
 
@@ -356,6 +368,11 @@ DUL_InitializeNetwork(const char *mode,
     *networkKey = NULL;
 
     // a few initializations must only be done the first time this function is called.
+    // The lock is taken on every call (not just when initializing) so that callers
+    // which find the network already initialized still synchronize-with the thread
+    // that performed the initialization, giving the global FSM StateTable a proper
+    // happens-before for any state machine running in other (worker) threads.
+    dulNetworkInitMutex.lock();
     if (! networkInitialized)
     {
       // make sure "Broken Pipe" signals don't terminate the application
@@ -368,6 +385,7 @@ DUL_InitializeNetwork(const char *mode,
 
       ++networkInitialized;
     }
+    dulNetworkInitMutex.unlock();
 
     // create PRIVATE_NETWORKKEY structure
     PRIVATE_NETWORKKEY *key = NULL;
@@ -1434,7 +1452,11 @@ DUL_NextPDV(DUL_ASSOCIATIONKEY ** callerAssociation, DUL_PDV * pdv)
         /* and finally, after the association's currentPDV variable has been completely set to the next */
         /* (unprocessed) PDV, we need to update the association's pdvPointer, so that it again points */
         /* to the address of the PDV which is represented by the association's currentPDV variable. */
-        (*association)->pdvPointer += 4 + pdvLength;
+        /* This is exactly the address we already computed in p above. (Advancing pdvPointer by */
+        /* "4 + pdvLength" instead would be wrong: pdvLength is the length of the *next* PDV, not the */
+        /* one we just stepped over, so for a PDU whose PDVs have different lengths the pointer would */
+        /* drift and eventually run past the fragment buffer, causing an out-of-bounds read.) */
+        (*association)->pdvPointer = p;
     }
     return EC_Normal;
 }
@@ -1562,7 +1584,7 @@ receiveTransportConnectionTCP(PRIVATE_NETWORKKEY ** network,
     struct timeval timeout_val;
     socklen_t len;
     int nfound, connected;
-    struct sockaddr from;
+    struct sockaddr_storage from;
     struct linger sockarg;
 
 #ifdef HAVE_FORK
@@ -1586,7 +1608,7 @@ receiveTransportConnectionTCP(PRIVATE_NETWORKKEY ** network,
       connected = 1;
 
       len = sizeof(from);
-      if (getpeername(sock, &from, &len))
+      if (getpeername(sock, OFreinterpret_cast(struct sockaddr*, &from), &len))
       {
           OFOStringStream stream;
           stream << "TCP Initialization Error: " << OFStandard::getLastNetworkErrorCode().message()
@@ -1691,7 +1713,7 @@ receiveTransportConnectionTCP(PRIVATE_NETWORKKEY ** network,
         len = sizeof(from);
         do
         {
-            sock = accept((*network)->networkSpecific.TCP.listenSocket, &from, &len);
+            sock = accept((*network)->networkSpecific.TCP.listenSocket, OFreinterpret_cast(struct sockaddr*, &from), &len);
 #ifdef _WIN32
         } while (sock == INVALID_SOCKET && WSAGetLastError() == WSAEINTR);
         if (sock == INVALID_SOCKET)
@@ -1859,7 +1881,18 @@ receiveTransportConnectionTCP(PRIVATE_NETWORKKEY ** network,
                 // close handles in PROCESS_INFORMATION structure
                 // and our local copy of the socket handle.
                 CloseHandle(hParentProcessHandle);
-                CloseHandle(pi.hProcess);
+
+                if (create_process_callback)
+                {
+                    // hand the process handle over to the callback process.
+                    // The user code is now responsible for closing the handle when not needed anymore.
+                    (*create_process_callback)(pi.hProcess);
+                }
+                else
+                {
+                    CloseHandle(pi.hProcess);
+                }
+
                 CloseHandle(pi.hThread);
                 closesocket(sock);
 
@@ -1911,8 +1944,10 @@ receiveTransportConnectionTCP(PRIVATE_NETWORKKEY ** network,
     if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (char *) &reuse, sizeof(reuse)) < 0)
 #endif
     {
-        OFString msg = "TCP Initialization Error: ";
-        msg += OFStandard::getLastNetworkErrorCode().message();
+        OFOStringStream stream;
+        stream << "TCP Initialization Error: " << OFStandard::getLastNetworkErrorCode().message()
+               << ", setsockopt failed on socket " << sock << OFStringStream_ends;
+        OFSTRINGSTREAM_GETOFSTRING(stream, msg)
         return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
     }
     setTCPBufferLength(sock);
@@ -1955,8 +1990,10 @@ receiveTransportConnectionTCP(PRIVATE_NETWORKKEY ** network,
 #endif
       if (setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (char*)&tcpNoDelay, sizeof(tcpNoDelay)) < 0)
       {
-        OFString msg = "TCP Initialization Error: ";
-        msg += OFStandard::getLastNetworkErrorCode().message();
+        OFOStringStream stream;
+        stream << "TCP Initialization Error: " << OFStandard::getLastNetworkErrorCode().message()
+               << ", setsockopt failed on socket " << sock << OFStringStream_ends;
+        OFSTRINGSTREAM_GETOFSTRING(stream, msg)
         return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
       }
 #ifdef DISABLE_NAGLE_ALGORITHM
@@ -1965,39 +2002,63 @@ receiveTransportConnectionTCP(PRIVATE_NETWORKKEY ** network,
 #endif
     }
 
-    // create string containing numerical IP address.
-    OFString client_dns_name;
-    char client_ip_address[20];
-    OFStandard::snprintf(client_ip_address, sizeof(client_ip_address), "%-d.%-d.%-d.%-d",  // this code is ugly but thread safe
-       ((int) from.sa_data[2]) & 0xff,
-       ((int) from.sa_data[3]) & 0xff,
-       ((int) from.sa_data[4]) & 0xff,
-       ((int) from.sa_data[5]) & 0xff);
 
+    // lookup string containing numerical IP address.
+    OFString client_dns_name;
+    OFString client_ip_address;
+    char host[NI_MAXHOST]; // buffer for numerical IP address in text form
+    char serv[NI_MAXSERV]; // buffer for port number in text form
+    if (getnameinfo((struct sockaddr*)&from, len,
+                    host, sizeof(host),
+                    serv, sizeof(serv),
+                    NI_NUMERICHOST | NI_NUMERICSERV) == 0)
+    {
+        client_ip_address = host;
+    }
+    else
+    {
+        client_ip_address = "unknown address";
+    }
+
+    // lookup hostname
     if (! dcmDisableGethostbyaddr.get())
-       client_dns_name = OFStandard::getHostnameByAddress(&from.sa_data[2], sizeof(struct in_addr), AF_INET);
+    {
+         struct sockaddr *saddr = OFreinterpret_cast(struct sockaddr*, &from);
+         if (saddr->sa_family == AF_INET6)
+         {
+             client_dns_name = OFStandard::getHostnameByAddress(&saddr->sa_data[6], sizeof(struct in6_addr), AF_INET6);
+         }
+         else if (saddr->sa_family == AF_INET)
+         {
+             client_dns_name = OFStandard::getHostnameByAddress(&saddr->sa_data[2], sizeof(struct in_addr), AF_INET);
+         }
+    }
 
     if (client_dns_name.length() == 0)
     {
         // reverse DNS lookup disabled or host not found, use numerical address
-        OFStandard::strlcpy(params->callingPresentationAddress, client_ip_address,
+        OFStandard::strlcpy(params->callingPresentationAddress, client_ip_address.c_str(),
           sizeof(params->callingPresentationAddress));
-        OFStandard::strlcpy((*association)->remoteNode, client_ip_address, sizeof((*association)->remoteNode));
-        DCMNET_DEBUG("Association Received: " << params->callingPresentationAddress );
+        OFStandard::strlcpy((*association)->remoteNode, client_ip_address.c_str(),
+          sizeof((*association)->remoteNode));
     }
     else
     {
+        // use either full domain name (if DUL_FULLDOMAINNAME is set) or just the hostname
         char node[260];
         if ((*network)->options & DUL_FULLDOMAINNAME)
             OFStandard::strlcpy(node, client_dns_name.c_str(), sizeof(node));
         else {
-            if (sscanf(client_dns_name.c_str(), "%[^.]", node) != 1)
+            // extract the first label (up to the first '.') of the hostname. The field width
+            // (sizeof(node)-1 = 259) must be specified to prevent a stack buffer overflow, since
+            // the DNS name returned by getHostnameByAddress() may be longer than this buffer.
+            if (sscanf(client_dns_name.c_str(), "%259[^.]", node) != 1)
                 node[0] = '\0';
         }
         OFStandard::strlcpy((*association)->remoteNode, node, sizeof((*association)->remoteNode));
         OFStandard::strlcpy(params->callingPresentationAddress, node, sizeof(params->callingPresentationAddress));
-        DCMNET_DEBUG("Association Received: " << params->callingPresentationAddress );
     }
+    DCMNET_DEBUG("Association Received: " << params->callingPresentationAddress );
 
 #ifdef WITH_TCPWRAPPER
     const char *daemon = dcmTCPWrapperDaemonName.get();
@@ -2010,7 +2071,7 @@ receiveTransportConnectionTCP(PRIVATE_NETWORKKEY ** network,
 
         struct request_info request;
         request_init(&request, RQ_CLIENT_NAME, client_dns_name.c_str(), 0);
-        request_set(&request, RQ_CLIENT_ADDR, client_ip_address, 0);
+        request_set(&request, RQ_CLIENT_ADDR, client_ip_address.c_str(), 0);
         request_set(&request, RQ_USER, STRING_UNKNOWN, 0);
         request_set(&request, RQ_DAEMON, daemon, 0);
 
@@ -2164,100 +2225,192 @@ initializeNetworkTCP(PRIVATE_NETWORKKEY ** key, void *parameter)
         ((*key)->applicationFunction & DICOM_APPLICATION_ACCEPTOR) &&
         (! processIsForkedChild))
     {
-
-      socklen_t length;
-
 #ifdef _WIN32
-      SOCKET sock;
+        SOCKET sock = INVALID_SOCKET;
 #else
-      int sock;
+        int sock = -1;
 #endif
-      struct sockaddr_in server;
 
-      /* Create socket for Internet type communication */
-      (*key)->networkSpecific.TCP.port = *(int *) parameter;
+        // extract port number from the generic parameter passed to this function
+        (*key)->networkSpecific.TCP.port = *(int *) parameter;
+        int port = (*key)->networkSpecific.TCP.port;
 
-      // Create socket and prevent leakage of the open socket to processes called with exec()
-      // by using SOCK_CLOEXEC (where available) or FD_CLOEXEC (POSIX.1-2008)
+        // determine which protocol family we should support
+        T_ASC_ProtocolFamily supportedFamily = dcmIncomingProtocolFamily.get();
+        int af = 0;
+        switch(supportedFamily)
+        {
+            case ASC_AF_Default:
+              af = AF_INET; // for now the default is to use IPv4 only
+              break;
+            case ASC_AF_INET:
+              af = AF_INET; // IPv4 only
+              break;
+            case ASC_AF_INET6:
+              af = AF_INET6; // IPv6 only
+              break;
+            case ASC_AF_UNSPEC:
+              af = AF_INET6; // IPv6 in dual-stack mode
+              break;
+        }
+
+        // Create socket and prevent leakage of the open socket to processes called with exec()
+        // by using SOCK_CLOEXEC (where available) or FD_CLOEXEC (POSIX.1-2008)
 #ifdef SOCK_CLOEXEC
-      (*key)->networkSpecific.TCP.listenSocket = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-      sock = (*key)->networkSpecific.TCP.listenSocket;
+        sock = socket(af, SOCK_STREAM | SOCK_CLOEXEC, 0);
 #elif defined(FD_CLOEXEC)
-      (*key)->networkSpecific.TCP.listenSocket = socket(AF_INET, SOCK_STREAM, 0);
-      sock = (*key)->networkSpecific.TCP.listenSocket;
-      if (sock >= 0)
-      {
-          int flags = fcntl(sock, F_GETFD, 0);
-          fcntl(sock, F_SETFD, FD_CLOEXEC | flags);
-      }
+        sock = socket(af, SOCK_STREAM, 0);
+        if (sock >= 0)
+        {
+            int flags = fcntl(sock, F_GETFD, 0);
+            fcntl(sock, F_SETFD, FD_CLOEXEC | flags);
+        }
 #else
-      (*key)->networkSpecific.TCP.listenSocket = socket(AF_INET, SOCK_STREAM, 0);
-      sock = (*key)->networkSpecific.TCP.listenSocket;
+        sock = socket(af, SOCK_STREAM, 0);
 #endif
-
 #ifdef _WIN32
-      if (sock == INVALID_SOCKET)
+        if (sock == INVALID_SOCKET)
 #else
-      if (sock < 0)
+        if (sock < 0)
 #endif
-      {
-        OFString msg = "TCP Initialization Error: ";
-        msg += OFStandard::getLastNetworkErrorCode().message();
-        return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
-      }
-      reuse = 1;
+        {
+            OFString msg = "TCP Initialization Error: ";
+            msg += OFStandard::getLastNetworkErrorCode().message();
+            return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
+        }
+
+        // store socket handle
+        (*key)->networkSpecific.TCP.listenSocket = sock;
+
+        // make sure that no other process is already bound to the same port.
+        // In this case we want bind() to fail.
 #ifdef _WIN32
-      if (setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *) &reuse, sizeof(reuse)) < 0)
+        if (setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *) &reuse, sizeof(reuse)) < 0)
 #else
-      if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (char *) &reuse, sizeof(reuse)) < 0)
+        if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (char *) &reuse, sizeof(reuse)) < 0)
 #endif
-      {
-        OFString msg = "TCP Initialization Error: ";
-        msg += OFStandard::getLastNetworkErrorCode().message();
-          return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
-      }
+        {
+#ifdef _WIN32
+            (void) shutdown(sock,  1 /* SD_SEND */);
+            closesocket(sock);
+            (*key)->networkSpecific.TCP.listenSocket = INVALID_SOCKET;
+#else
+            close(sock);
+            (*key)->networkSpecific.TCP.listenSocket = -1;
+#endif
+            OFString msg = "TCP Initialization Error: ";
+            msg += OFStandard::getLastNetworkErrorCode().message();
+            return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
+        }
 
-      /* Name socket using wildcards */
-      server.sin_family = AF_INET;
-      server.sin_addr.s_addr = INADDR_ANY;
-      server.sin_port = htons(OFstatic_cast(Uint16, ((*key)->networkSpecific.TCP.port)));
-      if (bind(sock, (struct sockaddr *) & server, sizeof(server)))
-      {
-        OFString msg = "TCP Initialization Error: ";
-        msg += OFStandard::getLastNetworkErrorCode().message();
-        return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
-      }
-      /* Find out assigned port number and print it out */
-      length = sizeof(server);
-      if (getsockname(sock, (struct sockaddr *) &server, &length))
-      {
-        OFString msg = "TCP Initialization Error: ";
-        msg += OFStandard::getLastNetworkErrorCode().message();
-        return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
-      }
+        // configure the IPv6 socket either as IPv6 only or as a dual stack socket
+        // that accepts IPv4 via v4-mapped
+        if (af == AF_INET6)
+        {
+            int off = (supportedFamily == ASC_AF_UNSPEC) ? 0 : 1;
+            if (setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&off, sizeof(off)))
+            {
+#ifdef _WIN32
+                (void) shutdown(sock,  1 /* SD_SEND */);
+                closesocket(sock);
+                (*key)->networkSpecific.TCP.listenSocket = INVALID_SOCKET;
+#else
+                close(sock);
+                (*key)->networkSpecific.TCP.listenSocket = -1;
+#endif
+                OFString msg = "TCP Initialization Error: ";
+                msg += OFStandard::getLastNetworkErrorCode().message();
+                return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
+            }
+        }
 
-      /* If port 0 was specified by the client, the OS has assigned an unused port. */
-      if ((*key)->networkSpecific.TCP.port == 0) {
-        const u_short assignedPort = ntohs(server.sin_port);
-        (*key)->networkSpecific.TCP.port = assignedPort;
-        *(int *) parameter = assignedPort;
-      }
+        // bind the socket to the given port number
+        OFBool bind_ok = OFFalse;
+        if (af == AF_INET6) {
+            struct sockaddr_in6 server6;
+            memset(&server6, 0, sizeof(server6));
+            server6.sin6_family = AF_INET6;
+            server6.sin6_addr = in6addr_any;
+            server6.sin6_port = htons(OFstatic_cast(Uint16, port));
+            if (bind(sock, (struct sockaddr *)&server6, sizeof(server6)) == 0) bind_ok = OFTrue;
+        } else if (af == AF_INET) {
+            struct sockaddr_in server;
+            memset(&server, 0, sizeof(server));
+            server.sin_family = AF_INET;
+            server.sin_addr.s_addr = INADDR_ANY;
+            server.sin_port = htons(OFstatic_cast(Uint16, port));
+            if (bind(sock, (struct sockaddr *)&server, sizeof(server)) == 0) bind_ok = OFTrue;
+        }
 
-      sockarg.l_onoff = 0;
-      if (setsockopt(sock, SOL_SOCKET, SO_LINGER, (char *) &sockarg, sizeof(sockarg)) < 0)
-      {
-        OFString msg = "TCP Initialization Error: ";
-        msg += OFStandard::getLastNetworkErrorCode().message();
-        return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
-      }
+        if (! bind_ok) {
+#ifdef _WIN32
+            (void) shutdown(sock,  1 /* SD_SEND */);
+            closesocket(sock);
+            (*key)->networkSpecific.TCP.listenSocket = INVALID_SOCKET;
+#else
+            close(sock);
+           (*key)->networkSpecific.TCP.listenSocket = -1;
+#endif
+           OFString msg = "TCP Initialization Error: ";
+           msg += OFStandard::getLastNetworkErrorCode().message();
+           return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
+       }
 
-      /* Listen on the socket */
-      if (listen(sock, PRV_LISTENBACKLOG) < 0)
-      {
-        OFString msg = "TCP Initialization Error: ";
-        msg += OFStandard::getLastNetworkErrorCode().message();
-        return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
-      }
+       // disable linger mode, i.e. when closing the socket,
+       // do not wait until all queued messages for the socket have been
+       // successfully sent or the linger timeout has been reached.
+       sockarg.l_onoff = 0;
+       if (setsockopt(sock, SOL_SOCKET, SO_LINGER, (char *) &sockarg, sizeof(sockarg)) < 0)
+       {
+#ifdef _WIN32
+           (void) shutdown(sock,  1 /* SD_SEND */);
+            closesocket(sock);
+            (*key)->networkSpecific.TCP.listenSocket = INVALID_SOCKET;
+#else
+            close(sock);
+            (*key)->networkSpecific.TCP.listenSocket = -1;
+#endif
+            OFString msg = "TCP Initialization Error: ";
+            msg += OFStandard::getLastNetworkErrorCode().message();
+            return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
+        }
+
+        // listen for incoming connections, limit backlog to at most
+        // PRV_LISTENBACKLOG (i.e. 50) incoming connection request
+        if (listen(sock, PRV_LISTENBACKLOG) < 0)
+        {
+#ifdef _WIN32
+            (void) shutdown(sock,  1 /* SD_SEND */);
+            closesocket(sock);
+            (*key)->networkSpecific.TCP.listenSocket = INVALID_SOCKET;
+#else
+            close(sock);
+            (*key)->networkSpecific.TCP.listenSocket = -1;
+#endif
+            OFString msg = "TCP Initialization Error: ";
+            msg += OFStandard::getLastNetworkErrorCode().message();
+            return makeDcmnetCondition(DULC_TCPINITERROR, OF_error, msg.c_str());
+        }
+
+        // If port 0 was specified by the caller, the OS has assigned an unused port.
+        // store this port and return it in the parameter passed to this function
+        if (port == 0)
+        {
+            if (af == AF_INET6)
+            {
+                struct sockaddr_in6 sin6; socklen_t sl = sizeof(sin6);
+                if (getsockname(sock, (struct sockaddr *)&sin6, &sl) == 0)
+                    port = ntohs(sin6.sin6_port);
+            }
+            else
+            {
+                struct sockaddr_in sin; socklen_t sl = sizeof(sin);
+                if (getsockname(sock, (struct sockaddr *)&sin, &sl) == 0)
+                    port = ntohs(sin.sin_port);
+            }
+            (*key)->networkSpecific.TCP.port = port;
+            *(int *) parameter = port;
+        }
     }
 
     (*key)->networkSpecific.TCP.tLayer = new DcmTransportLayer();

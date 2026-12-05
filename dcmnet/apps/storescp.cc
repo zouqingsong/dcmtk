@@ -1,6 +1,6 @@
 /*
  *
- *  Copyright (C) 1994-2025, OFFIS e.V.
+ *  Copyright (C) 1994-2026, OFFIS e.V.
  *  All rights reserved.  See COPYRIGHT file for details.
  *
  *  This software and supporting documentation were developed by
@@ -38,6 +38,7 @@ END_EXTERN_C
 #include "dcmtk/ofstd/ofstd.h"
 #include "dcmtk/ofstd/ofconapp.h"
 #include "dcmtk/ofstd/ofbmanip.h"       /* for OFBitmanipTemplate */
+#include "dcmtk/ofstd/oflist.h"
 #include "dcmtk/ofstd/ofdatime.h"
 #include "dcmtk/dcmnet/dicom.h"         /* for DICOM_APPLICATION_ACCEPTOR */
 #include "dcmtk/dcmnet/dimse.h"
@@ -94,7 +95,6 @@ static void renameOnEndOfStudy();
 static OFString replaceChars( const OFString &srcstr, const OFString &pattern, const OFString &substitute );
 static void executeCommand( const OFString &cmd );
 static void cleanChildren(pid_t pid, OFBool synch);
-static void sanitizeAETitle(OFString& aet);
 static OFCondition acceptUnknownContextsWithPreferredTransferSyntaxes(
          T_ASC_Parameters * params,
          const char* transferSyntaxes[],
@@ -109,6 +109,59 @@ enum E_SortStudyMode
     ESM_StudyInstanceUID,
     ESM_PatientName
 };
+
+#ifdef WIN32
+struct ChildProcessData
+{
+    HANDLE processHandle;
+    HANDLE waitHandle;
+    bool   done;
+};
+
+OFList< ChildProcessData * > ChildProcessList;
+HANDLE ChildProcessEvent = NULL;
+
+// This callback function will be executed by Windows in a separate thread when
+// a child process has ended, similar to the SIGCHLD callback on Posix systems
+static void CALLBACK onExitedCallback(void* context, BOOLEAN /* isTimeOut */)
+{
+    // mark the related entry for the client process that has ended as "done", i.e. ready for clean-up
+    bool *done = OFstatic_cast(bool *, context);
+    *done = true;
+
+    // if the main thread is in a blocking wait in cleanChildren() because
+    // the maximum number of child processes was running, let the main thread continue now
+    if (ChildProcessEvent) SetEvent(ChildProcessEvent);
+}
+
+// This callback function will be called in the main thread by receiveTransportConnectionTCP()
+// whenever a new child process has been create by CreateProcessA().
+// The context parameter is a pointer to the process handle, which we must store
+// and close when not needed anymore.
+static void processCreatedCallback(void *context)
+{
+    // event handler for blocking wait in cleanChildren()
+    if (ChildProcessEvent == NULL) ChildProcessEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+
+    // create new entry in list of child processes
+    ChildProcessData *cbd = new ChildProcessData();
+    cbd->processHandle = OFstatic_cast(HANDLE, context);
+    cbd->done = false;
+
+    // request Windows to call onExitedCallback() when the child process with the given process handle has exited
+    if (RegisterWaitForSingleObject(&cbd->waitHandle, cbd->processHandle, onExitedCallback, &cbd->done, INFINITE, WT_EXECUTEONLYONCE))
+    {
+        ChildProcessList.push_back(cbd);
+    }
+    else
+    {
+        OFLOG_WARN(storescpLogger, "RegisterWaitForSingleObject() failed, unable to track child process");
+        CloseHandle(cbd->processHandle);
+        delete cbd;
+    }
+}
+
+#endif
 
 OFBool             opt_showPresentationContexts = OFFalse;
 OFBool             opt_uniqueFilenames = OFFalse;
@@ -168,20 +221,28 @@ OFBool             opt_forkMode = OFFalse;
 
 OFBool             opt_forkedChild = OFFalse;
 OFBool             opt_execSync = OFFalse;            // default: execute in background
-
+volatile size_t    numChildren = 0;
+OFCmdUnsignedInt   opt_maxChildren = OFstatic_cast(OFCmdUnsignedInt, -1);
 
 #ifdef HAVE_WAITPID
+
 /** signal handler for SIGCHLD signals that immediately cleans up
- *  terminated children.
+ *  terminated children and adjusts the count of child processes
  */
 extern "C" void sigChildHandler(int)
 {
-  int status = 0;
-  waitpid( -1, &status, WNOHANG );
-  signal(SIGCHLD, sigChildHandler);
+    while (waitpid( -1, NULL, WNOHANG) > 0)
+    {
+        if (numChildren > 0)
+        {
+            // In C++20, operator-- on variables with volateile qualifier is deprecated.
+            size_t n = numChildren - 1;
+            numChildren = n;
+        }
+    }
 }
-#endif
 
+#endif
 
 /* helper macro for converting stream output to a string */
 #define CONVERT_TO_STRING(output, string) \
@@ -227,9 +288,14 @@ int main(int argc, char *argv[])
 #ifdef _WIN32
     cmd.addOption("--forked-child",                        "process is forked child, internal use only", OFCommandLine::AF_Internal);
 #endif
+    cmd.addOption("--max-associations",                 1, "[m]ax: integer (default: unlimited)", "limit number of parallel associations to m");
 #endif
 
   cmd.addGroup("network options:");
+    cmd.addSubGroup("IP protocol version:");
+      cmd.addOption("--ipv4",                   "-i4",     "use IPv4 only (default)");
+      cmd.addOption("--ipv6",                   "-i6",     "use IPv6 only");
+      cmd.addOption("--ip-auto",                "-i0",     "use IPv6/IPv4 dual stack");
     cmd.addSubGroup("association negotiation profile from configuration file:");
       cmd.addOption("--config-file",            "-xf",  2, "[f]ilename, [p]rofile: string",
                                                            "use profile p from config file f");
@@ -411,6 +477,14 @@ int main(int argc, char *argv[])
     {
       opt_inetd_mode = OFTrue;
       opt_forkMode = OFFalse;
+      if (cmd.findOption("--fork"))
+      {
+        app.checkConflict("--inetd", "--fork", opt_inetd_mode);
+      }
+      if (cmd.findOption("--max-associations"))
+      {
+        app.checkDependence("--max-associations", "--fork", opt_forkMode);
+      }
 
       // duplicate stdin, which is the socket passed by inetd
       int inetd_fd = dup(0);
@@ -446,13 +520,17 @@ int main(int argc, char *argv[])
       opt_forkMode = OFFalse;
     if (cmd.findOption("--fork"))
     {
-      app.checkConflict("--inetd", "--fork", opt_inetd_mode);
       opt_forkMode = OFTrue;
     }
     cmd.endOptionBlock();
 #ifdef _WIN32
     if (cmd.findOption("--forked-child")) opt_forkedChild = OFTrue;
 #endif
+    if (cmd.findOption("--max-associations"))
+    {
+      app.checkDependence("--max-associations", "--fork", opt_forkMode);
+      app.checkValue(cmd.getValueAndCheckMin(opt_maxChildren, 1));
+    }
 #endif
 
     if (opt_inetd_mode)
@@ -544,6 +622,13 @@ int main(int argc, char *argv[])
     if (cmd.findOption("--abort-during")) opt_abortDuringStore = OFTrue;
     if (cmd.findOption("--promiscuous")) opt_promiscuous = OFTrue;
     if (cmd.findOption("--uid-padding")) opt_correctUIDPadding = OFTrue;
+
+    // set the IP protocol version
+    cmd.beginOptionBlock();
+    if (cmd.findOption("--ipv4")) dcmIncomingProtocolFamily.set(ASC_AF_INET);
+    if (cmd.findOption("--ipv6")) dcmIncomingProtocolFamily.set(ASC_AF_INET6);
+    if (cmd.findOption("--ip-auto")) dcmIncomingProtocolFamily.set(ASC_AF_UNSPEC);
+    cmd.endOptionBlock();
 
     if (cmd.findOption("--config-file"))
     {
@@ -921,7 +1006,7 @@ int main(int argc, char *argv[])
   else
   {
     // parent process
-    if (opt_forkMode) DUL_requestForkOnTransportConnectionReceipt(argc, argv);
+    if (opt_forkMode) DUL_requestForkOnTransportConnectionReceipt(argc, argv, &processCreatedCallback);
   }
 #endif
 
@@ -937,6 +1022,7 @@ int main(int argc, char *argv[])
   if (OFStandard::dropPrivileges().bad())
   {
       OFLOG_FATAL(storescpLogger, "setuid() failed, maximum number of processes/threads for uid already running.");
+      ASC_dropNetwork(&net);
       return 1;
   }
 
@@ -944,21 +1030,41 @@ int main(int argc, char *argv[])
   cond = tlsOptions.createTransportLayer(net, NULL, app, cmd);
   if (cond.bad()) {
       OFLOG_FATAL(storescpLogger, DimseCondition::dump(temp_str, cond));
+      ASC_dropNetwork(&net);
       exit(1);
   }
 
 #ifdef HAVE_WAITPID
   // register signal handler
-  signal(SIGCHLD, sigChildHandler);
+  struct sigaction sa;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_NOCLDSTOP | SA_RESTART;
+  sa.sa_handler = sigChildHandler;
+  sigaction(SIGCHLD, &sa, NULL);
 #endif
 
   while (cond.good())
   {
+#if defined(HAVE_WAITPID) || defined(WIN32)
+    /* if the maximum number of child processes is active,
+     * wait until at least one child terminates before
+     * continuing to accept incoming associations
+     */
+    if (numChildren == opt_maxChildren)
+    {
+        OFLOG_INFO(storescpLogger, "Maximum number of associations reached, waiting for child process to terminate");
+        while (numChildren == opt_maxChildren)
+        {
+            cleanChildren(-1, OFTrue);
+        }
+    }
+#endif
+
     /* receive an association and acknowledge or reject it. If the association was */
     /* acknowledged, offer corresponding services and invoke one or more if required. */
     cond = acceptAssociation(net, asccfg, tlsOptions.secureConnectionRequested());
 
-    /* remove zombie child processes */
+    /* remove zombie child processes, do not block */
     cleanChildren(-1, OFFalse);
 
     /* since storescp is usually terminated with SIGTERM or the like,
@@ -1023,7 +1129,11 @@ static OFCondition acceptAssociation(T_ASC_Network *net, DcmAssociationConfigura
 
   if (cond.code() == DULC_FORKEDCHILD)
   {
-    // OFLOG_DEBUG(storescpLogger, DimseCondition::dump(temp_str, cond));
+    // we are the parent process in fork mode and have successfully forked a child process
+    // that will handle the association. Just clean up the association in this process.
+    // Note: in C++20, operator++ on variables with volateile qualifier is deprecated.
+    size_t n = numChildren + 1;
+    numChildren = n;
     goto cleanup;
   }
 
@@ -1076,8 +1186,10 @@ static OFCondition acceptAssociation(T_ASC_Network *net, DcmAssociationConfigura
 
 #if defined(HAVE_FORK) || defined(_WIN32)
   if (opt_forkMode)
+  {
     OFLOG_INFO(storescpLogger, "Association Received in " << (DUL_processIsForkedChild() ? "child" : "parent")
         << " process (pid: " << OFStandard::getProcessID() << ")");
+  }
   else
 #endif
   OFLOG_INFO(storescpLogger, "Association Received");
@@ -1490,7 +1602,9 @@ static OFCondition acceptAssociation(T_ASC_Network *net, DcmAssociationConfigura
     calledAETitle.clear();
   }
   // store calling presentation address (i.e. remote hostname)
-  callingPresentationAddress = OFSTRING_GUARD(assoc->params->DULparams.callingPresentationAddress);
+  callingPresentationAddress = "\"";
+  callingPresentationAddress += OFSTRING_GUARD(assoc->params->DULparams.callingPresentationAddress);
+  callingPresentationAddress += "\"";
 
   /* now do the real work, i.e. receive DIMSE commands over the network connection */
   /* which was established and handle these commands correspondingly. In case of */
@@ -1686,6 +1800,9 @@ struct StoreCallbackData
   OFString imageFileName;
   DcmFileFormat* dcmff;
   T_ASC_Association* assoc;
+  /// indicates whether the object of the current C-STORE request has been stored
+  /// successfully, i.e. whether the name of an output file has been recorded for it
+  OFBool objectStored;
 };
 
 
@@ -1771,6 +1888,10 @@ storeSCPCallback(
     // remember callback data
     StoreCallbackData *cbdata = OFstatic_cast(StoreCallbackData *, callbackData);
 
+    // the caller needs to know whether the object has really been stored before it
+    // acts on the output file. Any early return below means that it has not been.
+    cbdata->objectStored = OFFalse;
+
     // Concerning the following line: an appropriate status code is already set in the resp structure,
     // it need not be success. For example, if the caller has already detected an out of resources problem
     // then the status will reflect this.  The callback function is still called to allow cleanup.
@@ -1854,6 +1975,7 @@ storeSCPCallback(
             dateTime.getTime().getHour(), dateTime.getTime().getMinute(), dateTime.getTime().getIntSecond(), dateTime.getTime().getMilliSecond());
 
           OFString subdirectoryName;
+          OFString s;
           switch (opt_sortStudyMode)
           {
             case ESM_Timestamp:
@@ -1868,18 +1990,48 @@ storeSCPCallback(
               subdirectoryName = opt_sortStudyDirPrefix;
               if (!subdirectoryName.empty())
                 subdirectoryName += '_';
-              subdirectoryName += currentStudyInstanceUID;
-              OFStandard::sanitizeFilename(subdirectoryName);
+              s = currentStudyInstanceUID;
+              OFStandard::sanitizeFilename(s);
+              if (s != currentStudyInstanceUID)
+              {
+                OFLOG_WARN(storescpLogger, "Sanitized unusual characters in Study Instance UID, converted from \"" << currentStudyInstanceUID << "\" to \"" << s << "\".");
+              }
+              subdirectoryName += s;
               break;
             case ESM_PatientName:
               // pattern: "[Patient's Name]_[YYYYMMDD]_[HHMMSSMMM]"
               subdirectoryName = currentPatientName;
+              OFStandard::sanitizeFilename(subdirectoryName);
+              if (subdirectoryName != currentPatientName)
+              {
+                // It is quite normal that we need to sanitize characters in PatientName.
+                // Therefore, this is only a debug message and not a warning, unlike the other
+                // messages about sanitized fields, which are normally not expected.
+                OFLOG_DEBUG(storescpLogger, "Sanitized characters in Patient Name, converted from \"" << currentPatientName << "\" to \"" << subdirectoryName << "\".");
+              }
               subdirectoryName += '_';
               subdirectoryName += timestamp;
-              OFStandard::sanitizeFilename(subdirectoryName);
               break;
             case ESM_None:
               break;
+          }
+
+          // Refuse to use a subdirectory name that would resolve to ".",
+          // ".." or be empty. Such a name would cause the subsequent mkdir
+          // call to operate on the output directory itself or its parent,
+          // allowing a peer-supplied Study Instance UID or Patient Name
+          // value of "." or ".." to make incoming instances land outside
+          // the configured output directory. Names that merely contain
+          // dots ("1.2.3", "J.SMITH") are accepted as before: legitimate
+          // DICOM UIDs are dotted by design, and the embedded path
+          // separators that would be needed to form a parent reference
+          // have already been replaced by sanitizeFilename() above.
+          if (subdirectoryName.empty() || subdirectoryName == "." || subdirectoryName == "..")
+          {
+            OFLOG_ERROR(storescpLogger, "Refusing to use subdirectory name \"" << subdirectoryName
+                << "\" derived from received attributes (would resolve to the output directory itself or its parent)");
+            rsp->DimseStatus = STATUS_STORE_Error_CannotUnderstand;
+            return;
           }
 
           // create subdirectoryPathAndName (string with full path to new subdirectory)
@@ -1986,6 +2138,8 @@ storeSCPCallback(
       // able to perform the placeholder substitution in executeOnReception()
       outputFileNameArray.push_back(OFStandard::getFilenameFromPath(tmpStr, cbdata->imageFileName));
     }
+
+    cbdata->objectStored = (rsp->DimseStatus == STATUS_Success);
   }
 }
 
@@ -2085,8 +2239,13 @@ static OFCondition storeSCP(
     else
     {
       // Use the SOP instance UID as found in the C-STORE request message as part of the filename
-      OFString uid(OFSTRING_GUARD(req->AffectedSOPInstanceUID));
+      OFString s(OFSTRING_GUARD(req->AffectedSOPInstanceUID));
+      OFString uid = s;
       OFStandard::sanitizeFilename(uid);
+      if (uid != s)
+      {
+        OFLOG_WARN(storescpLogger, "Sanitized unusual characters in SOP Instance UID, converted from \"" << s << "\" to \"" << uid << "\".");
+      }
       OFStandard::snprintf(imageFileName, sizeof(imageFileName), "%s%c%s.%s%s", opt_outputDirectory.c_str(), PATH_SEPARATOR, dcmSOPClassUIDToModality(req->AffectedSOPClassUID, "UNKNOWN"),
         uid.c_str(), opt_fileNameExtension.c_str());
     }
@@ -2109,6 +2268,7 @@ static OFCondition storeSCP(
   callbackData.imageFileName = imageFileName;
   DcmFileFormat dcmff;
   callbackData.dcmff = &dcmff;
+  callbackData.objectStored = OFFalse;
 
   // store SourceApplicationEntityTitle in metaheader
   if (assoc && assoc->params)
@@ -2159,8 +2319,12 @@ static OFCondition storeSCP(
 #endif
 
   // if everything was successful so far and option --exec-on-reception is set,
-  // we want to execute a certain command which was passed to the application
-  if( cond.good() && opt_execOnReception != NULL )
+  // we want to execute a certain command which was passed to the application.
+  // The condition being good only means that the DIMSE exchange itself worked, so
+  // the object could still have been rejected. In that case no output file has been
+  // written for this request, and the command would refer to the file of an earlier
+  // one, which could even have been received from a different peer.
+  if( cond.good() && callbackData.objectStored && opt_execOnReception != NULL )
     executeOnReception();
 
   // if everything was successful so far, go ahead and handle possible end-of-study events
@@ -2207,34 +2371,6 @@ static void executeEndOfStudyEvents()
   lastStudySubdirectoryPathAndName.clear();
 }
 
-/* replace all characters that might be interpreted by the shell with underscores
- */
-static void sanitizeAETitle(OFString& aet)
-{
-  static const char sanitized_aetitle_charset[] =
-  {
-    ' ', '_', '_', '_', '_', '_', '_', '_', '_', '_', '_', '_', '_', '-', '.', '_',
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ':', '_', '_', '_', '_', '_',
-    '@', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O',
-    'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '_', '_', '_', '_', '_',
-    '_', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o',
-    'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '_', '_', '_', '_', '_'
-  };
-
-  // the aet string starts and ends with quotation marks. We ignore these.
-  size_t len = aet.length();
-  if (len < 3) return;
-
-  char c;
-  --len;
-  for (size_t i=1; i < len; ++i)
-  {
-    c = aet[i];
-    if (c != 0 && (c < 32 || c >= 127)) c = '_'; else c = sanitized_aetitle_charset[c-32];
-    aet[i] = c;
-  }
-}
-
 static void executeOnReception()
     /*
      * This function deals with the execution of the command line which was passed
@@ -2256,35 +2392,51 @@ static void executeOnReception()
   if( !opt_ignore )
   {
     // perform substitution for placeholder #p (depending on presence of any --sort-xxx option)
+    // Note: We do not enclose this in quotes because it may be used as part of a path expression.
     OFString dir = (opt_sortStudyMode == ESM_None) ? opt_outputDirectory : subdirectoryPathAndName;
     cmd = replaceChars( cmd, OFString(PATH_PLACEHOLDER), dir );
 
     // perform substitution for placeholder #f; note that outputFileNameArray.back()
     // always contains the name of the file (without path) which was written last.
-    OFString outputFileName = outputFileNameArray.back();
-    cmd = replaceChars( cmd, OFString(FILENAME_PLACEHOLDER), outputFileName );
+    // The array is only empty if no object has been stored at all, in which case the
+    // caller should not have called this function.
+    // Note: We do not enclose this in quotes because it may be used as part of a path expression.
+    if( !outputFileNameArray.empty() )
+    {
+      OFString outputFileName = outputFileNameArray.back();
+      cmd = replaceChars( cmd, OFString(FILENAME_PLACEHOLDER), outputFileName );
+    }
   }
 
-  // perform substitution for placeholder #a
+  // perform substitution for placeholder #a.
+  // Note that this string is already enclosed in double quotes at this point
   s = callingAETitle;
-  sanitizeAETitle(s);
+  OFStandard::sanitizeAETitle(s);
   if (s != callingAETitle)
   {
     OFLOG_WARN(storescpLogger, "Sanitized unusual characters in calling aetitle, converted from " << callingAETitle << " to " << s << ".");
   }
   cmd = replaceChars( cmd, OFString(CALLING_AETITLE_PLACEHOLDER), s );
 
-  // perform substitution for placeholder #c
+  // perform substitution for placeholder #c.
+  // Note that this string is already enclosed in double quotes at this point
   s = calledAETitle;
-  sanitizeAETitle(s);
+  OFStandard::sanitizeAETitle(s);
   if (s != calledAETitle)
   {
     OFLOG_WARN(storescpLogger, "Sanitized unusual characters in called aetitle, converted from " << calledAETitle << " to " << s << ".");
   }
   cmd = replaceChars( cmd, OFString(CALLED_AETITLE_PLACEHOLDER), s );
 
-  // perform substitution for placeholder #r
-  cmd = replaceChars( cmd, OFString(CALLING_PRESENTATION_ADDRESS_PLACEHOLDER), callingPresentationAddress );
+  // perform substitution for placeholder #r.
+  // Note that this string is already enclosed in double quotes at this point
+  s = callingPresentationAddress;
+  OFStandard::sanitizeAETitle(s);
+  if (s != callingPresentationAddress)
+  {
+    OFLOG_WARN(storescpLogger, "Sanitized unusual characters in calling presentation address, converted from " << callingPresentationAddress << " to " << s << ".");
+  }
+  cmd = replaceChars( cmd, OFString(CALLING_PRESENTATION_ADDRESS_PLACEHOLDER), s );
 
   // Execute command in a new process
   executeCommand( cmd );
@@ -2389,20 +2541,38 @@ static void executeOnEndOfStudy()
   OFString s;
 
   // perform substitution for placeholder #p; #p will be substituted by lastStudySubdirectoryPathAndName
+  // Note: We do not enclose this in quotes because it may be used as part of a path expression.
   cmd = replaceChars( cmd, OFString(PATH_PLACEHOLDER), lastStudySubdirectoryPathAndName );
 
-  // perform substitution for placeholder #a
+  // perform substitution for placeholder #a.
+  // Note that this string is already enclosed in double quotes at this point
   s = callingAETitle;
-  sanitizeAETitle(s);
+  OFStandard::sanitizeAETitle(s);
+  if (s != callingAETitle)
+  {
+    OFLOG_WARN(storescpLogger, "Sanitized unusual characters in calling aetitle, converted from " << callingAETitle << " to " << s << ".");
+  }
   cmd = replaceChars( cmd, OFString(CALLING_AETITLE_PLACEHOLDER), s );
 
-  // perform substitution for placeholder #c
+  // perform substitution for placeholder #c.
+  // Note that this string is already enclosed in double quotes at this point
   s = calledAETitle;
-  sanitizeAETitle(s);
+  OFStandard::sanitizeAETitle(s);
+  if (s != calledAETitle)
+  {
+    OFLOG_WARN(storescpLogger, "Sanitized unusual characters in called aetitle, converted from " << calledAETitle << " to " << s << ".");
+  }
   cmd = replaceChars( cmd, OFString(CALLED_AETITLE_PLACEHOLDER), s );
 
-  // perform substitution for placeholder #r
-  cmd = replaceChars( cmd, OFString(CALLING_PRESENTATION_ADDRESS_PLACEHOLDER), callingPresentationAddress );
+  // perform substitution for placeholder #r.
+  // Note that this string is already enclosed in double quotes at this point
+  s = callingPresentationAddress;
+  OFStandard::sanitizeAETitle(s);
+  if (s != callingPresentationAddress)
+  {
+    OFLOG_WARN(storescpLogger, "Sanitized unusual characters in calling presentation address, converted from " << callingPresentationAddress << " to " << s << ".");
+  }
+  cmd = replaceChars( cmd, OFString(CALLING_PRESENTATION_ADDRESS_PLACEHOLDER), s );
 
   // Execute command in a new process
   executeCommand( cmd );
@@ -2454,9 +2624,12 @@ static void executeCommand( const OFString &cmd )
     OFLOG_ERROR(storescpLogger, "cannot execute command '" << cmd << "' (fork failed)");
   else if (pid > 0)
   {
-    /* we are the parent process */
-    /* remove pending zombie child processes */
-    cleanChildren(pid, opt_execSync);
+    /* we are the parent process. If we are in fork mode or
+     * in synchronous exec mode, wait for the child process to terminate
+     * and then clean up the process to avoid interference with the
+     * counter that counts the number of child process in the main process
+     */
+    cleanChildren(pid, opt_execSync || opt_forkMode);
   }
   else // in case we are the child process, execute the command etc.
   {
@@ -2498,7 +2671,7 @@ static void executeCommand( const OFString &cmd )
 #ifdef HAVE_WAITPID
 static void cleanChildren(pid_t pid, OFBool synch)
 #else
-static void cleanChildren(pid_t /* pid */, OFBool /* synch */)
+static void cleanChildren(pid_t /* pid */, OFBool synch)
 #endif
   /*
    * This function removes child processes that have terminated,
@@ -2506,23 +2679,57 @@ static void cleanChildren(pid_t /* pid */, OFBool /* synch */)
    */
 {
 #ifdef HAVE_WAITPID
-  int stat_loc;
-  int child = 1;
-  int options = synch ? 0 : WNOHANG;
-  while (child > 0)
-  {
-    child = OFstatic_cast(int, waitpid(pid, &stat_loc, options));
-    if (child < 0)
+    int stat_loc;
+    int child = 1;
+    int options = synch ? 0 : WNOHANG;
+    while (child > 0)
     {
-      if (errno != ECHILD)
+      child = OFstatic_cast(int, waitpid(pid, &stat_loc, options));
+      if (child > 0)
       {
-        char buf[256];
-        OFLOG_WARN(storescpLogger, "wait for child failed: " << OFStandard::strerror(errno, buf, sizeof(buf)));
+        if (numChildren > 0)
+        {
+          // In C++20, operator-- on variables with volateile qualifier is deprecated.
+          size_t n = numChildren - 1;
+          numChildren = n;
+        }
       }
+      else if (child < 0)
+      {
+        if (errno != ECHILD)
+        {
+          char buf[256];
+          OFLOG_WARN(storescpLogger, "wait for child failed: " << OFStandard::strerror(errno, buf, sizeof(buf)));
+        }
+      }
+      if (synch) options = 0; // break out of loop
     }
-
-    if (synch) child = -1; // break out of loop
-  }
+#elif defined(WIN32)
+    if (synch && ChildProcessEvent)
+    {
+        // block until a child process has ended
+        WaitForSingleObject(ChildProcessEvent, INFINITE);
+    }
+    OFListIterator(ChildProcessData *) first = ChildProcessList.begin();
+    OFListIterator(ChildProcessData *) last = ChildProcessList.end();
+    while (first != last)
+    {
+        if ((*first)->done)
+        {
+            // clean up wait handle
+            UnregisterWaitEx((*first)->waitHandle, INVALID_HANDLE_VALUE);
+            // close process handle
+            CloseHandle((*first)->processHandle);
+            // delete list entry
+            delete *first;
+            first = ChildProcessList.erase(first);
+            // decrease counter for child processes
+            // Note: in C++20, operator-- on variables with volateile qualifier is deprecated.
+            size_t n = numChildren - 1;
+            numChildren = n;
+        }
+        else ++first;
+    }
 #endif
 }
 
